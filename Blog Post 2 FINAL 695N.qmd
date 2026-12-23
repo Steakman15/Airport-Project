@@ -1,0 +1,351 @@
+---
+title: "Too Big to Fail? Global Aviation Network — Blog Post 2"
+author: "Colin Leary"
+format: html
+execute:
+  echo: true
+  message: false
+  warning: true
+---
+
+## Research question
+
+How vulnerable is the global aviation network to losing its most central airports?
+
+For now, I'll use loss of connectivity as the main idea of vulnerability. Later, I want to measure it with both the share of surviving airports in the less connected component and changes in efficiency. This post is largely trying to get a usable network.
+
+## 1. Setup
+
+```{r}
+packages <- c("DBI", "duckdb", "igraph", "ggplot2", "knitr")
+missing <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing)) install.packages(missing)
+
+library(DBI)
+library(igraph)
+library(ggplot2)
+library(knitr)
+
+input_files <- c("airports.csv", "routes.csv", "flightlist_20190101_20190131.csv")
+stopifnot(all(file.exists(input_files)))
+
+#Found all these packages online to help with the flights dataset. I want to use tons of data, but RStudio isnt that good at handling it. These packages allow you to work with a DF without it ever REALLY being in R
+
+con <- dbConnect(duckdb::duckdb(), dbdir = ":memory:")
+run_sql <- function(query) invisible(dbExecute(con, query))
+sql_path <- function(x) gsub("'", "''", normalizePath(x, winslash = "/"), fixed = TRUE)
+
+load_csv <- function(table_name, file_name) {
+  invisible(dbExecute(con, sprintf(
+    "CREATE TEMP TABLE %s AS SELECT * FROM read_csv_auto('%s', all_varchar = true)",
+    table_name, sql_path(file_name)
+  )))
+}
+```
+
+## 2. Look at the raw data
+
+```{r}
+load_csv("airports_raw", "airports.csv")
+load_csv("routes_raw", "routes.csv")
+
+# Only keep some columns
+run_sql(sprintf("\n  CREATE TEMP TABLE flight_codes AS\n  SELECT\n    NULLIF(UPPER(TRIM(origin)), '') AS origin_icao,\n    NULLIF(UPPER(TRIM(destination)), '') AS destination_icao,\n    LEFT(\"day\", 10) AS flight_day\n  FROM read_csv_auto('%s', all_varchar = true)\n", sql_path("flightlist_20190101_20190131.csv")))
+
+file_sizes <- data.frame(
+  file = input_files,
+  size_mb = round(file.size(input_files) / 1024^2, 1)
+)
+kable(file_sizes)
+
+raw_counts <- dbGetQuery(con, "
+  SELECT 'Airports' AS dataset, COUNT(*) AS rows FROM airports_raw
+  UNION ALL
+  SELECT 'Route listings', COUNT(*) FROM routes_raw
+  UNION ALL
+  SELECT 'January 2019 flights', COUNT(*) FROM flight_codes
+")
+kable(raw_counts)
+```
+
+## 3. Clean airport codes and routes
+
+The airport dataset contains both IATA codes andICAO codes. The route file uses IATA; the flight list uses ICAO. Are you kidding me. I try to figure out the joins below
+
+```{r}
+run_sql("
+  CREATE TEMP TABLE airport_lookup AS
+  SELECT
+    NULLIF(UPPER(TRIM(iata_code)), '') AS iata,
+    NULLIF(UPPER(TRIM(icao_code)), '') AS icao,
+    name AS airport,
+    type AS airport_type,
+    iso_country AS country,
+    continent,
+    TRY_CAST(latitude_deg AS DOUBLE) AS latitude,
+    TRY_CAST(longitude_deg AS DOUBLE) AS longitude,
+    scheduled_service
+  FROM airports_raw
+")
+
+# The route file contains multiple airline listings for some airport pairs, get rid of duplicates
+# Group by origin and destination is meant to make exactly one edge per route, we'll do weights later
+run_sql("
+  CREATE TEMP TABLE route_pairs AS
+  SELECT
+    UPPER(TRIM(src_iata)) AS origin_iata,
+    UPPER(TRIM(dst_iata)) AS destination_iata,
+    COUNT(*) AS route_listings,
+    COUNT(DISTINCT airline_iata) AS listed_airlines
+  FROM routes_raw
+  WHERE LENGTH(TRIM(src_iata)) = 3
+    AND LENGTH(TRIM(dst_iata)) = 3
+    AND UPPER(TRIM(src_iata)) <> UPPER(TRIM(dst_iata))
+    AND TRIM(stops) = '0'
+  GROUP BY 1, 2
+")
+
+# Join airport info twice: once for the origin and once for the destination.
+run_sql("
+  CREATE TEMP TABLE routes_enriched AS
+  SELECT r.*,
+         a.airport AS origin_airport, a.country AS origin_country,
+         a.latitude AS origin_lat, a.longitude AS origin_lon,
+         b.airport AS destination_airport, b.country AS destination_country,
+         b.latitude AS destination_lat, b.longitude AS destination_lon
+  FROM route_pairs r
+  LEFT JOIN airport_lookup a ON r.origin_iata = a.iata
+  LEFT JOIN airport_lookup b ON r.destination_iata = b.iata
+")
+
+#Confirmation
+route_checks <- dbGetQuery(con, "
+  SELECT
+    COUNT(*) AS distinct_directed_routes,
+    COUNT(*) FILTER (WHERE origin_airport IS NULL) AS unmatched_origins,
+    COUNT(*) FILTER (WHERE destination_airport IS NULL) AS unmatched_destinations,
+    COUNT(*) FILTER (WHERE origin_lat IS NULL OR destination_lat IS NULL) AS missing_coordinates
+  FROM routes_enriched
+")
+kable(route_checks)
+
+# Make sure the airport join didn't multiply rows
+duplicate_codes <- dbGetQuery(con, "
+  SELECT 'IATA' AS code_type, COUNT(*) AS repeated_codes FROM (
+    SELECT iata FROM airport_lookup WHERE iata IS NOT NULL GROUP BY iata HAVING COUNT(*) > 1
+  )
+  UNION ALL
+  SELECT 'ICAO', COUNT(*) FROM (
+    SELECT icao FROM airport_lookup WHERE icao IS NOT NULL GROUP BY icao HAVING COUNT(*) > 1
+  )
+")
+kable(duplicate_codes)
+```
+
+## 4. Check the flight list
+
+Before using flight counts as weights, check which observations have usable airport identifiers. Keep missing information visible rather than silently dropping it.
+
+```{r}
+flight_checks <- dbGetQuery(con, "
+  SELECT
+    COUNT(*) AS flight_records,
+    COUNT(*) FILTER (WHERE origin_icao IS NULL) AS missing_origin,
+    COUNT(*) FILTER (WHERE destination_icao IS NULL) AS missing_destination,
+    COUNT(*) FILTER (WHERE origin_icao IS NULL OR destination_icao IS NULL) AS missing_either,
+    COUNT(*) FILTER (WHERE origin_icao IS NOT NULL AND origin_icao = destination_icao) AS same_origin_destination,
+    MIN(flight_day) AS first_day,
+    MAX(flight_day) AS last_day
+  FROM flight_codes
+")
+kable(flight_checks)
+
+# How many flight endpoints can we actually connect to our airport table?
+code_checks <- dbGetQuery(con, "
+  SELECT
+    COUNT(*) FILTER (WHERE f.origin_icao IS NOT NULL AND a.icao IS NULL) AS origin_icao_not_found,
+    COUNT(*) FILTER (WHERE f.destination_icao IS NOT NULL AND b.icao IS NULL) AS destination_icao_not_found,
+    COUNT(*) FILTER (
+      WHERE a.iata IS NOT NULL AND b.iata IS NOT NULL
+        AND f.origin_icao <> f.destination_icao
+    ) AS usable_flights_with_iata_codes
+  FROM flight_codes f
+  LEFT JOIN airport_lookup a ON f.origin_icao = a.icao
+  LEFT JOIN airport_lookup b ON f.destination_icao = b.icao
+")
+kable(code_checks)
+```
+
+**Cleaning notes to fill in after running:**
+
+|        |        |        |
+|--------|--------|--------|
+| 132146 | 264609 | 750427 |
+
+With 132,000 flights dropped for origin and 265,000 dropped for destination, we have an insane amount of missing data in our routes dataset it appears. To the chagrin of every data analyst everywhere, I am going to drop it, because we have tons of data left (750,000 rows).
+
+## 5. Build the weights
+
+Keep only pairs that appear in both the January flight data and routes. Count duplicates, wanted this time, and apply as weights
+
+```{r}
+run_sql("
+  CREATE TEMP TABLE flight_pairs AS
+  SELECT
+    a.iata AS origin_iata,
+    b.iata AS destination_iata,
+    COUNT(*) AS january_flights_observed
+  FROM flight_codes f
+  INNER JOIN airport_lookup a ON f.origin_icao = a.icao
+  INNER JOIN airport_lookup b ON f.destination_icao = b.icao
+  WHERE a.iata IS NOT NULL AND b.iata IS NOT NULL
+    AND f.origin_icao <> f.destination_icao
+  GROUP BY 1, 2
+")
+
+run_sql("
+  CREATE TEMP TABLE weighted_routes AS
+  SELECT r.*, f.january_flights_observed
+  FROM routes_enriched r
+  INNER JOIN flight_pairs f
+    ON r.origin_iata = f.origin_iata
+   AND r.destination_iata = f.destination_iata
+")
+
+weight_checks <- dbGetQuery(con, "
+  WITH totals AS (
+    SELECT
+      (SELECT COUNT(*) FROM route_pairs) AS routes_in_route_list,
+      (SELECT COUNT(*) FROM flight_pairs) AS observed_january_pairs,
+      (SELECT COUNT(DISTINCT (origin_iata, destination_iata))
+         FROM weighted_routes) AS matching_pairs_kept,
+      (SELECT COALESCE(SUM(january_flights_observed), 0)
+         FROM flight_pairs) AS observed_flights_with_airport_codes,
+      (SELECT COALESCE(SUM(january_flights_observed), 0)
+         FROM flight_pairs f
+         WHERE EXISTS (
+           SELECT 1 FROM route_pairs r
+           WHERE r.origin_iata = f.origin_iata
+             AND r.destination_iata = f.destination_iata
+         )) AS observed_flights_on_listed_routes
+  )
+  SELECT
+    routes_in_route_list,
+    observed_january_pairs,
+    matching_pairs_kept,
+    routes_in_route_list - matching_pairs_kept AS listed_routes_dropped,
+    observed_january_pairs - matching_pairs_kept AS observed_pairs_dropped,
+    observed_flights_with_airport_codes - observed_flights_on_listed_routes
+      AS observed_flight_records_dropped
+  FROM totals
+")
+kable(weight_checks)
+
+kable(dbGetQuery(con, "
+  SELECT origin_iata, destination_iata, january_flights_observed
+  FROM weighted_routes
+  WHERE january_flights_observed IS NOT NULL
+  ORDER BY january_flights_observed DESC
+  LIMIT 10
+"))
+```
+
+**Cleaning decision:** The network includes only directed airport pairs found in both datasets. Unmatched flight observations and routes with no January match are excluded, not treated as zero flights. While these routes still exist, I cannot take into account routes that run once monthly or less.
+
+## 6. Build the network
+
+```{r}
+edges <- dbGetQuery(con, "
+  SELECT origin_iata, destination_iata, route_listings,
+         listed_airlines, january_flights_observed
+  FROM weighted_routes
+")
+
+nodes <- dbGetQuery(con, "
+  SELECT a.iata AS name, a.airport, a.country, a.continent,
+         a.latitude, a.longitude, a.airport_type
+  FROM airport_lookup a
+  WHERE a.iata IN (
+    SELECT origin_iata FROM weighted_routes
+    UNION
+    SELECT destination_iata FROM weighted_routes
+  )
+")
+
+edges$january_flights_observed <- as.numeric(edges$january_flights_observed)
+g <- graph_from_data_frame(edges, directed = TRUE, vertices = nodes)
+
+network_summary <- data.frame(
+  airports = vcount(g),
+  directed_routes = ecount(g),
+  density = round(edge_density(g, loops = FALSE), 5),
+  weak_components = components(g, mode = "weak")$no
+)
+kable(network_summary)
+```
+
+## 7. First centrality measures
+
+Degree shows direct connections. Betweenness shows which airports sit along many shortest paths. I'll use unweighted paths for now
+
+```{r}
+centrality <- data.frame(
+  airport_code = V(g)$name,
+  airport = V(g)$airport,
+  country = V(g)$country,
+  out_degree = degree(g, mode = "out"),
+  total_degree = degree(g, mode = "all"),
+  betweenness = betweenness(g, directed = TRUE, weights = NA, normalized = TRUE)
+)
+
+kable(head(centrality[order(-centrality$out_degree),
+                     c("airport_code", "airport", "country", "out_degree")], 12))
+
+kable(head(centrality[order(-centrality$betweenness),
+                     c("airport_code", "airport", "country", "betweenness")], 12),
+      digits = 4)
+```
+
+Amsterdam, Chicago, and Frankfurt have some of the highest betweenness centrality scores. An airport with high betweenness should be very important to the network's overall connectivity, even if it doesn't have the most direct routes (most of them do though).
+
+## 8. Preliminary visualizations
+
+```{r}
+top_airports <- head(centrality[order(-centrality$out_degree), ], 15)
+
+ggplot(top_airports, aes(x = reorder(airport_code, out_degree), y = out_degree)) +
+  geom_col(fill = "blue") +
+  coord_flip() +
+  labs(title = "Airports with the most destinations",
+       x = "Airport", y = "Outgoing degree") +
+  theme_minimal()
+```
+
+Amsterdam Schipol has the highest outgoing degree, followed by Frankfurt and Paris Charles De Gaulle. European airports dominate the list, although some major US hubs like Chicago O'Hare made it too.
+
+```{r}
+ggplot(centrality, aes(x = out_degree)) +
+  geom_histogram(bins = 40, fill = "blue", color = "white") +
+  scale_y_continuous(trans = "log1p") +
+  labs(title = "How distributed are connections",
+       x = "Outgoing degree", y = "Number of airports (log)") +
+  theme_minimal()
+```
+
+For the purpose of this analysis, I love this graph. Most airports have a few destinations with only a couple over 100. This means those hubs removal may cause large issues in the system.
+
+## 9. Vulnerability plan / next steps
+
+Next, I plan to test how removing major airports affects the overall connectivity of the network. I'll compare removing airports with high degree and betweenness centrality against removing airports randomly. I am still considering the best ways to evaluate the network before and after removal to see a difference.
+
+One major limitation is that I dropped routes that couldn't be matched between the two datasets. This means some real connections may be missing, affecting the centrality rankings and vulnerability results. I especially don't like this because dropped connections are likely small airports, which I need. Major hubs will never be cut off from the network after one airport is remove, small regional airports may.
+
+```{r}
+# Save tables so later posts don't have to process the giant CSV.
+dir.create("results", showWarnings = FALSE)
+write.csv(nodes, "results/airport_nodes.csv", row.names = FALSE, na = "")
+write.csv(edges, "results/airport_edges.csv", row.names = FALSE, na = "")
+saveRDS(g, "results/airport_network.rds")
+
+dbDisconnect(con, shutdown = TRUE)
+```
